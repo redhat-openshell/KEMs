@@ -25,17 +25,33 @@ pem = ["pkcs8/pem"]
 pkcs8 = ["dep:const-oid", "dep:pkcs8"]
 zeroize = ["module-lattice/zeroize", "dep:zeroize"]
 
+# Routes crypto.rs's G/H/J/PRF/XOF (FIPS 203's own named auxiliary functions
+# -- SHA3-512, SHA3-256, SHAKE256, SHAKE256, SHAKE128, respectively) through
+# system OpenSSL instead of the RustCrypto `sha3`/`shake` crates, for
+# environments that require all cryptographic operations to go through a
+# FIPS-certifiable OpenSSL build. Nothing else in this crate (the NTT/
+# polynomial arithmetic, encoding, the ML-KEM algorithm itself) depends on
+# sha3/shake at all -- `sha3-rust-crypto` is the explicit opt-in for that
+# backend, mirroring the same split used throughout RHOAIENG-97009.
+openssl = ["dep:openssl", "alloc"]
+sha3-rust-crypto = ["dep:sha3", "dep:shake"]
+
 [dependencies]
 array = { version = "0.4.8", package = "hybrid-array", features = ["ctutils", "extra-sizes"] }
 module-lattice = { version = "0.2.4", features = ["ctutils"] }
 kem = "0.3"
 rand_core = "0.10"
-sha3 = { version = "0.12", default-features = false }
-shake = { version = "0.1", default-features = false }
+# Just the `XofReader` trait (for algebra.rs's `sample_ntt`, generic over it
+# regardless of which backend crypto.rs's `XOF` uses to produce one).
+# Always available, unlike `sha3`/`shake` below.
+digest = { version = "0.11", default-features = false }
 
 # optional dependencies
 const-oid = { version = "0.10.1", optional = true, default-features = false, features = ["db"] }
+openssl = { version = "0.10", optional = true }
 pkcs8 = { version = "0.11", optional = true, default-features = false }
+sha3 = { version = "0.12", optional = true, default-features = false }
+shake = { version = "0.1", optional = true, default-features = false }
 zeroize = { version = "1.8.1", optional = true, default-features = false }
 
 [dev-dependencies]

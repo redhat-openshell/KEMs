@@ -5,7 +5,12 @@ use crate::{
 };
 use array::{Array, ArraySize, typenum::U256};
 use module_lattice::{Encode, Field, MultiplyNtt, Truncate};
-use sha3::digest::XofReader;
+// Just the `XofReader` trait, not a concrete type -- `sample_ntt` (and the
+// test-only `sample_ntt_reference`) are generic over it, so they work
+// unchanged whichever backend crypto.rs's `XOF` resolves to. `digest` (an
+// always-available direct dependency, not the backend-selectable `sha3`)
+// is where this trait actually lives; `sha3` just re-exports it.
+use digest::XofReader;
 
 module_lattice::define_field!(BaseField, u16, u32, u64, 3329);
 
@@ -577,7 +582,7 @@ mod test {
         clippy::integer_division_remainder_used,
         reason = "test oracle on public values"
     )]
-    fn sample_ntt_reference(xof: &mut impl sha3::digest::XofReader) -> (NttPolynomial, usize) {
+    fn sample_ntt_reference(xof: &mut impl digest::XofReader) -> (NttPolynomial, usize) {
         let mut a = Array::<Elem, U256>::default();
         let mut j = 0;
         let mut consumed = 0;

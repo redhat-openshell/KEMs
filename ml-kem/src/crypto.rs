@@ -1,10 +1,51 @@
 #![allow(dead_code)]
 
+// For `OpenSslXofReader`'s growable buffer, below -- the only heap allocation anywhere in
+// this crate's own code (everything else uses fixed-size stack arrays via `hybrid-array`),
+// hence declared here rather than crate-wide.
+#[cfg(feature = "openssl")]
+extern crate alloc;
+
 use crate::{B32, param::CbdSamplingSize};
 use module_lattice::EncodedPolynomial;
+// `G`, `H`, `J`, `PRF`, `XOF` are FIPS 203's own named auxiliary functions
+// (SHA3-512, SHA3-256, SHAKE256, SHAKE256, SHAKE128 respectively). SHA-3/
+// SHAKE are themselves FIPS 202-approved -- unlike bcrypt/Argon2 elsewhere
+// in this effort, there's no structural reason they can't go through
+// OpenSSL, which implements them. `openssl`'s own `EVP_DigestSqueeze`
+// support (`Hasher::squeeze_xof`, callable repeatedly) backs `XOF`'s
+// incremental `XofReader` return value -- the only part of this file's
+// API that isn't a simple one-shot call.
+#[cfg(feature = "openssl")]
+use digest::XofReader;
+#[cfg(not(feature = "openssl"))]
 use sha3::{Digest, Sha3_256, Sha3_512};
+#[cfg(not(feature = "openssl"))]
 use shake::{ExtendableOutput, Shake128, Shake256, Update, XofReader};
 
+#[cfg(feature = "openssl")]
+pub(crate) fn G(inputs: &[impl AsRef<[u8]>]) -> (B32, B32) {
+    use openssl::hash::{Hasher, MessageDigest};
+
+    let mut h = Hasher::new(MessageDigest::sha3_512())
+        .expect("hasher init is infallible with a correctly installed OpenSSL backend");
+    for x in inputs {
+        h.update(x.as_ref())
+            .expect("hasher update is infallible with a correctly installed OpenSSL backend");
+    }
+    let out = h
+        .finish()
+        .expect("hasher finish is infallible with a correctly installed OpenSSL backend");
+
+    let mut a = B32::default();
+    let mut b = B32::default();
+
+    a.copy_from_slice(&out[..32]);
+    b.copy_from_slice(&out[32..]);
+    (a, b)
+}
+
+#[cfg(not(feature = "openssl"))]
 pub(crate) fn G(inputs: &[impl AsRef<[u8]>]) -> (B32, B32) {
     let mut h = Sha3_512::new();
     for x in inputs {
@@ -20,6 +61,18 @@ pub(crate) fn G(inputs: &[impl AsRef<[u8]>]) -> (B32, B32) {
     (a, b)
 }
 
+#[cfg(feature = "openssl")]
+pub(crate) fn H(x: impl AsRef<[u8]>) -> B32 {
+    use openssl::hash::{hash, MessageDigest};
+
+    let out = hash(MessageDigest::sha3_256(), x.as_ref())
+        .expect("hash is infallible with a correctly installed OpenSSL backend");
+    let mut b = B32::default();
+    b.copy_from_slice(&out);
+    b
+}
+
+#[cfg(not(feature = "openssl"))]
 pub(crate) fn H(x: impl AsRef<[u8]>) -> B32 {
     let mut h = Sha3_256::new();
     Digest::update(&mut h, x);
@@ -32,6 +85,24 @@ pub(crate) fn H(x: impl AsRef<[u8]>) -> B32 {
     out
 }
 
+#[cfg(feature = "openssl")]
+pub(crate) fn J(inputs: &[impl AsRef<[u8]>]) -> B32 {
+    use openssl::hash::{Hasher, MessageDigest};
+
+    let mut h = Hasher::new(MessageDigest::shake_256())
+        .expect("hasher init is infallible with a correctly installed OpenSSL backend");
+    for x in inputs {
+        h.update(x.as_ref())
+            .expect("hasher update is infallible with a correctly installed OpenSSL backend");
+    }
+
+    let mut out = B32::default();
+    h.finish_xof(&mut out)
+        .expect("XOF finish is infallible with a correctly installed OpenSSL backend");
+    out
+}
+
+#[cfg(not(feature = "openssl"))]
 pub(crate) fn J(inputs: &[impl AsRef<[u8]>]) -> B32 {
     let mut h = Shake256::default();
     for x in inputs {
@@ -46,6 +117,27 @@ pub(crate) fn J(inputs: &[impl AsRef<[u8]>]) -> B32 {
 
 pub(crate) type PrfOutput<Eta> = EncodedPolynomial<<Eta as CbdSamplingSize>::SampleSize>;
 
+#[cfg(feature = "openssl")]
+pub(crate) fn PRF<Eta>(s: &B32, b: u8) -> PrfOutput<Eta>
+where
+    Eta: CbdSamplingSize,
+{
+    use openssl::hash::{Hasher, MessageDigest};
+
+    let mut h = Hasher::new(MessageDigest::shake_256())
+        .expect("hasher init is infallible with a correctly installed OpenSSL backend");
+    h.update(s.as_ref())
+        .expect("hasher update is infallible with a correctly installed OpenSSL backend");
+    h.update(&[b])
+        .expect("hasher update is infallible with a correctly installed OpenSSL backend");
+
+    let mut out = PrfOutput::<Eta>::default();
+    h.finish_xof(&mut out)
+        .expect("XOF finish is infallible with a correctly installed OpenSSL backend");
+    out
+}
+
+#[cfg(not(feature = "openssl"))]
 pub(crate) fn PRF<Eta>(s: &B32, b: u8) -> PrfOutput<Eta>
 where
     Eta: CbdSamplingSize,
@@ -60,6 +152,80 @@ where
     out
 }
 
+/// Implements [`XofReader`] (an unbounded incremental reader -- `sample_ntt`'s rejection
+/// sampling doesn't know up front how many bytes it'll need) on top of OpenSSL's
+/// [`Hasher::finish_xof`](openssl::hash::Hasher::finish_xof), a one-shot "give me exactly N
+/// bytes" call.
+///
+/// `Hasher::squeeze_xof` (truly incremental, call-it-again-for-more) would be the direct fit,
+/// but it needs OpenSSL 3.3+ (`EVP_DigestSqueeze`, added there) -- below what RHEL 9's
+/// FIPS-validated module (3.0.7) or even this fork's own CI/dev environments necessarily have.
+/// Rebuilding a bigger one-shot buffer on demand works just as well: a XOF's output is
+/// "prefix-consistent" by construction (squeezing N bytes from a given absorbed input always
+/// reproduces the same first N bytes as squeezing any M > N would), so re-deriving from the same
+/// inputs with a larger requested length, then resuming from the same read position, is exactly
+/// equivalent to having read further from a true incremental squeeze -- just redone from
+/// scratch each time the buffer runs out, rather than incrementally.
+#[cfg(feature = "openssl")]
+pub(crate) struct OpenSslXofReader {
+    rho: B32,
+    i: u8,
+    j: u8,
+    buf: alloc::vec::Vec<u8>,
+    pos: usize,
+}
+
+/// SHAKE128's rate (block size) in bytes, times a handful of blocks: a generous first guess
+/// covering `sample_ntt`'s typical consumption (expected ~1.5 XOF bytes per output coefficient,
+/// 256 coefficients per call) with room to spare for the occasional unlucky run of rejections,
+/// without usually needing a `grow`.
+#[cfg(feature = "openssl")]
+const INITIAL_XOF_LEN: usize = 168 * 4;
+
+#[cfg(feature = "openssl")]
+impl OpenSslXofReader {
+    fn grow(&mut self, new_len: usize) {
+        use openssl::hash::{Hasher, MessageDigest};
+
+        let mut h = Hasher::new(MessageDigest::shake_128())
+            .expect("hasher init is infallible with a correctly installed OpenSSL backend");
+        h.update(self.rho.as_ref())
+            .expect("hasher update is infallible with a correctly installed OpenSSL backend");
+        h.update(&[self.i, self.j])
+            .expect("hasher update is infallible with a correctly installed OpenSSL backend");
+
+        self.buf.resize(new_len, 0);
+        h.finish_xof(&mut self.buf)
+            .expect("XOF finish is infallible with a correctly installed OpenSSL backend");
+    }
+}
+
+#[cfg(feature = "openssl")]
+impl XofReader for OpenSslXofReader {
+    fn read(&mut self, buffer: &mut [u8]) {
+        let end = self.pos + buffer.len();
+        if end > self.buf.len() {
+            self.grow(end.max(self.buf.len() * 2));
+        }
+        buffer.copy_from_slice(&self.buf[self.pos..end]);
+        self.pos = end;
+    }
+}
+
+#[cfg(feature = "openssl")]
+pub(crate) fn XOF(rho: &B32, i: u8, j: u8) -> impl XofReader {
+    let mut reader = OpenSslXofReader {
+        rho: *rho,
+        i,
+        j,
+        buf: alloc::vec::Vec::new(),
+        pos: 0,
+    };
+    reader.grow(INITIAL_XOF_LEN);
+    reader
+}
+
+#[cfg(not(feature = "openssl"))]
 pub(crate) fn XOF(rho: &B32, i: u8, j: u8) -> impl XofReader {
     let mut h = Shake128::default();
     h.update(rho);
